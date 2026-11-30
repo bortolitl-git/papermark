@@ -2,7 +2,7 @@ import { NextApiRequest, NextApiResponse } from "next";
 
 import { HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { DocumentStorageType } from "@prisma/client";
+import { DocumentStorageType, ItemType } from "@prisma/client";
 import slugify from "@sindresorhus/slugify";
 import path from "node:path";
 
@@ -25,11 +25,50 @@ import {
 //   presign -> presigned PUT url for a file (new version or new document)
 //   commit  -> creates the DocumentVersion and promotes it to primary
 //   create  -> creates a document from an uploaded file and adds it to a
-//              dataroom folder
+//              dataroom folder, with the folder's group permissions
+//   mkdir   -> creates a dataroom folder, with its parent's group permissions
 //   remove  -> takes a document out of a dataroom (it stays in All Documents)
 //   delete  -> deletes a document for good, files included; the caller has to
 //              send the document's exact name as confirmName
 // It never moves documents and never sends notifications.
+
+// A new item gets the same viewer-group and permission-group access as the
+// folder it is created in. Root items (no folder) get none, as in the UI when
+// nothing is ticked. Anything finer is set in the dashboard afterwards.
+async function inheritGroupPermissions(
+  sourceFolderId: string | null,
+  itemId: string,
+  itemType: ItemType,
+) {
+  if (!sourceFolderId) return { viewerGroups: 0, permissionGroups: 0 };
+  const where = { itemId: sourceFolderId, itemType: ItemType.DATAROOM_FOLDER };
+  const [viewer, permission] = await Promise.all([
+    prisma.viewerGroupAccessControls.findMany({
+      where,
+      select: { groupId: true, canView: true, canDownload: true },
+    }),
+    prisma.permissionGroupAccessControls.findMany({
+      where,
+      select: {
+        groupId: true,
+        canView: true,
+        canDownload: true,
+        canDownloadOriginal: true,
+      },
+    }),
+  ]);
+  await prisma.$transaction([
+    prisma.viewerGroupAccessControls.createMany({
+      data: viewer.map((v) => ({ ...v, itemId, itemType })),
+      skipDuplicates: true,
+    }),
+    prisma.permissionGroupAccessControls.createMany({
+      data: permission.map((v) => ({ ...v, itemId, itemType })),
+      skipDuplicates: true,
+    }),
+  ]);
+  return { viewerGroups: viewer.length, permissionGroups: permission.length };
+}
 
 export const config = {
   maxDuration: 60,
@@ -120,6 +159,53 @@ export default async function handle(
       });
     }
 
+    if (action === "mkdir") {
+      const { dataroomId } = body;
+      const name = String(body.name ?? "").trim();
+      const parentPath = String(body.parentPath ?? "/");
+      if (!name) {
+        return res.status(400).json({ error: "name is required" });
+      }
+      const dataroom = await prisma.dataroom.findUnique({
+        where: { id: dataroomId, teamId },
+        select: { id: true },
+      });
+      if (!dataroom) {
+        return res.status(404).json({ error: "Dataroom not found" });
+      }
+      let parentId: string | null = null;
+      if (parentPath !== "/") {
+        const parent = await prisma.dataroomFolder.findUnique({
+          where: { dataroomId_path: { dataroomId, path: parentPath } },
+          select: { id: true },
+        });
+        if (!parent) {
+          return res.status(400).json({ error: "Parent folder not found" });
+        }
+        parentId = parent.id;
+      }
+      const folderPath =
+        (parentPath === "/" ? "" : parentPath) + "/" + slugify(name);
+      const existing = await prisma.dataroomFolder.findUnique({
+        where: { dataroomId_path: { dataroomId, path: folderPath } },
+        select: { id: true },
+      });
+      if (existing) {
+        return res
+          .status(409)
+          .json({ error: "Folder already exists", path: folderPath });
+      }
+      const folder = await prisma.dataroomFolder.create({
+        data: { name, path: folderPath, parentId, dataroomId },
+      });
+      const inherited = await inheritGroupPermissions(
+        parentId,
+        folder.id,
+        ItemType.DATAROOM_FOLDER,
+      );
+      return res.status(201).json({ path: folder.path, name, inherited });
+    }
+
     if (action === "remove") {
       const { dataroomId, documentId } = body;
       const row = await prisma.dataroomDocument.findFirst({
@@ -164,13 +250,11 @@ export default async function handle(
         }
       }
       await prisma.document.delete({ where: { id: doc.id } });
-      return res
-        .status(200)
-        .json({
-          deleted: doc.id,
-          name: doc.name,
-          versions: doc.versions.length,
-        });
+      return res.status(200).json({
+        deleted: doc.id,
+        name: doc.name,
+        versions: doc.versions.length,
+      });
     }
 
     const { contentType } = body;
@@ -303,13 +387,18 @@ export default async function handle(
         data: { dataroomId, documentId: created.id, folderId },
       });
 
+      const inherited = await inheritGroupPermissions(
+        folderId,
+        row.id,
+        ItemType.DATAROOM_DOCUMENT,
+      );
+
       return res.status(201).json({
         documentId: created.id,
         dataroomDocumentId: row.id,
         fileSize,
-        // Datarooms with viewer or permission groups do not show a new
-        // document to those groups until its permissions are set in the UI.
         groups: dataroom._count,
+        inherited,
       });
     }
 
